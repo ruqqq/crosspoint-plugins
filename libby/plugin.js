@@ -235,10 +235,48 @@ CrossPoint.registerPlugin(async (container, api) => {
     return r;
   }
 
+  function isOversizedRelayError(error) {
+    return /(?:\/api\/relay\s+413|response too large|more data than this device can)/i
+      .test(String(error && error.message || error));
+  }
+
+  async function libbyJsonViaSd(url, what, extra) {
+    const suffix = Date.now() + '-' + Math.floor(Math.random() * 0x100000000).toString(16);
+    const tempPath = '/.crosspoint/libby-sync-' + suffix + '.json';
+    let downloaded = false;
+    try {
+      const r = await api.fetchToSd(url, tempPath, libbyHeaders(extra));
+      downloaded = true;
+      if (r.error) throw new Error('fetch: ' + r.error);
+      if (r.status < 200 || r.status >= 300) {
+        throw new Error('Libby returned HTTP ' + r.status + ' while downloading ' + what);
+      }
+      const response = await fetch('/download?path=' + encodeURIComponent(tempPath));
+      if (!response.ok) {
+        throw new Error('could not read the downloaded Libby response (HTTP ' +
+          response.status + ')');
+      }
+      return parseJson(await response.text(), url);
+    } finally {
+      if (downloaded) await deleteFile(tempPath);
+    }
+  }
+
   async function libbyJson(method, path, body) {
     const url = path.startsWith('http') ? path : LIBBY_BASE + path;
     const extra = body ? { 'Content-Type': 'application/json' } : {};
-    const r = await libbyRequest(method, url, body, extra);
+    let r;
+    try {
+      r = await libbyRequest(method, url, body, extra);
+    } catch (e) {
+      // /chip/sync can exceed the relay's 32 KB response buffer. The download
+      // API streams the same authenticated GET to SD without that limit.
+      if (method === 'GET' && url === LIBBY_BASE + '/chip/sync' &&
+          isOversizedRelayError(e)) {
+        return libbyJsonViaSd(url, path, extra);
+      }
+      throw e;
+    }
     if (r.status < 200 || r.status >= 300) {
       const result = libbyResult(r);
       // Nothing the reader can do about this one, so say what it means rather
