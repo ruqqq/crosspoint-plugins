@@ -349,13 +349,16 @@ const CRYPTO = async (op, fields = {}) => {
 
 // One harness for every Libby test. `libbyHandler` decides what the Libby host
 // answers so each test can shape only the calls it cares about.
-async function renderLibby({ libbyHandler, storedLibby, storedCredential } = {}) {
+async function renderLibby({
+  libbyHandler, fetchToSdHandler, storedLibby, storedCredential,
+} = {}) {
   const document = fakeDocument(LIBBY_IDS);
   const state = {
     writes: [], downloads: [], deletes: [], relayCalls: [], chipCalls: [],
     fulfillmentOperations: [], mkdirs: [],
     savedCredential: storedCredential || '',
     storedLibby: storedLibby || null,
+    downloadedFiles: new Map(),
   };
 
   const relay = async (method, url, headers = {}, body = '') => {
@@ -392,6 +395,15 @@ async function renderLibby({ libbyHandler, storedLibby, storedCredential } = {})
     async fetchToSd(url, dest, headers) {
       state.downloads.push({ url, dest, headers });
       state.fulfillmentOperations.push('download');
+      if (fetchToSdHandler) {
+        const result = await fetchToSdHandler(url, dest, headers, state);
+        if (result.body !== undefined) state.downloadedFiles.set(dest, result.body);
+        return {
+          status: result.status,
+          bytes: result.bytes === undefined ? String(result.body || '').length : result.bytes,
+          error: result.error,
+        };
+      }
       return { status: 200, bytes: 4321 };
     },
   };
@@ -402,7 +414,9 @@ async function renderLibby({ libbyHandler, storedLibby, storedCredential } = {})
       return response();
     }
     if (url === '/delete') {
-      state.deletes.push(new URLSearchParams(options.body).get('path'));
+      const path = new URLSearchParams(options.body).get('path');
+      state.deletes.push(path);
+      state.downloadedFiles.delete(path);
       return response();
     }
     if (url.startsWith('/api/files')) {
@@ -423,6 +437,9 @@ async function renderLibby({ libbyHandler, storedLibby, storedCredential } = {})
         return state.storedLibby
           ? response({ text: JSON.stringify(state.storedLibby) })
           : response({ status: 404 });
+      }
+      if (state.downloadedFiles.has(path)) {
+        return response({ text: state.downloadedFiles.get(path) });
       }
       return response({ status: 404 });
     }
@@ -705,17 +722,49 @@ test('libby names each step while linking instead of going silent', async () => 
   assert.match(joined, /Reading your library/);
 });
 
-test('libby explains an oversized sync instead of leaking the relay error', async () => {
+test('libby streams an oversized sync to SD when the relay throws 413', async () => {
   const handler = libbyOk({
     before: (method, url) => {
-      // What the device returns when a response exceeds its 32 KB buffer.
-      if (url.endsWith('/chip/sync')) return { error: 'response too large, use /api/fetch' };
+      if (url.endsWith('/chip/sync')) {
+        throw new Error('/api/relay 413: response too large, use /api/fetch');
+      }
       return null;
     },
   });
-  const { document } = await renderLibby({ libbyHandler: handler, storedLibby: LINKED });
+  const { document, state } = await renderLibby({
+    libbyHandler: handler,
+    storedLibby: LINKED,
+    fetchToSdHandler: async (url, dest, headers) => {
+      assert.equal(url, 'https://sentry.libbyapp.com/chip/sync');
+      assert.match(dest, /^\/\.crosspoint\/libby-sync-\d+-[0-9a-f]+\.json$/);
+      assert.equal(headers.Authorization, 'Bearer ' + LINKED.identity);
+      return { status: 200, body: JSON.stringify(SYNC_PAYLOAD) };
+    },
+  });
+  assert.match(document.elements['lby-loans'].innerHTML, /Adobe Book/);
+  assert.match(document.elements['lby-loans'].innerHTML, /Adobe Book/);
+  assert.equal(state.downloads.length, 1);
+  assert.deepEqual(state.deletes, [state.downloads[0].dest]);
+  assert.equal(state.downloadedFiles.size, 0, 'the temporary sync file must be removed');
+});
 
-  const status = document.elements['lib-status'].textContent;
-  assert.match(status, /more data than this device can/);
-  assert.equal(/api\/fetch/.test(status), false, 'internal advice should not reach the user');
+test('libby also streams an oversized sync returned as a relay error object', async () => {
+  const handler = libbyOk({
+    before: (method, url) => {
+      if (url.endsWith('/chip/sync')) {
+        return { error: 'response too large, use /api/fetch' };
+      }
+      return null;
+    },
+  });
+  const { document } = await renderLibby({
+    libbyHandler: handler,
+    storedLibby: LINKED,
+    fetchToSdHandler: async () => ({
+      status: 200,
+      body: JSON.stringify(SYNC_PAYLOAD),
+    }),
+  });
+
+  assert.match(document.elements['lby-loans'].innerHTML, /Open Book/);
 });
