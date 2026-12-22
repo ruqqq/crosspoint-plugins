@@ -20,6 +20,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   const ADEPT_NS = 'http://ns.adobe.com/adept';
   const ACS = 'https://adeactivate.adobe.com/adept';
   const ADEPT_CT = 'application/vnd.adobe.adept+xml';
+  const BYTEBOOKS_QUERY = '?ofByteBooks=1';
   const CREDENTIAL_PATH = '/.crosspoint/content.key';
   const HOBBES = '10.0.4';
   const currentFolder = new URLSearchParams(window.location.search).get('path') || '/';
@@ -452,6 +453,21 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
     return undefined;
   }
+  function findVendorCertificate(node) {
+    const certificates = [];
+    function walk(current) {
+      if (!current || typeof current === 'string') return;
+      if (current.name === 'certificate' || current.name.endsWith(':certificate')) {
+        certificates.push(current);
+      }
+      for (const child of current.children || []) walk(child);
+    }
+    walk(node);
+    const tagged = certificates.find((certificate) =>
+      String(certificate.attrs?.ofByteBooks || '').toLowerCase() === 'true');
+    const selected = tagged || certificates[0];
+    return selected ? textContent(selected).trim() : '';
+  }
   function deepCopy(node) {
     return { name: node.name, attrs: Object.assign({}, node.attrs),
       children: node.children.map((c) => (typeof c === 'string' ? c : deepCopy(c))) };
@@ -671,12 +687,51 @@ CrossPoint.registerPlugin(async (container, api) => {
     const authURL = req(find(info, 'authURL'), 'authURL');
     const userInfoURL = req(find(info, 'userInfoURL'), 'userInfoURL');
     const certificate = req(find(info, 'certificate'), 'certificate');
-    const authInfo = parseXml((await httpGet(authURL + '/AuthenticationServiceInfo')).body);
-    const authenticationCertificate = req(find(authInfo, 'certificate'), 'certificate');
+    let authInfo;
+    let useByteBooks = false;
+    try {
+      authInfo = parseXml((await httpGet(
+        authURL + '/AuthenticationServiceInfo' + BYTEBOOKS_QUERY)).body);
+      useByteBooks = true;
+    } catch (e) {
+      authInfo = parseXml((await httpGet(
+        authURL + '/AuthenticationServiceInfo')).body);
+    }
+    const authenticationCertificate = findVendorCertificate(authInfo);
+    if (!authenticationCertificate) throw new Error('service info missing certificate');
     return {
       acsServer: ACS, authURL, userInfoURL, activationURL: ACS,
-      certificate, authenticationCertificate, operatorUrls: [], licenseServiceCerts: {},
+      useByteBooks, certificate, authenticationCertificate,
+      operatorUrls: [], licenseServiceCerts: {},
     };
+  }
+  async function refreshSessionAuthInfo(act) {
+    if (!act) return;
+    const authURL = String(act.authURL || ACS).replace(/\/+$/, '');
+    let authInfo;
+    let useByteBooks = false;
+    try {
+      authInfo = parseXml((await httpGet(
+        authURL + '/AuthenticationServiceInfo' + BYTEBOOKS_QUERY)).body);
+      useByteBooks = true;
+    } catch (e) {
+      authInfo = parseXml((await httpGet(
+        authURL + '/AuthenticationServiceInfo')).body);
+    }
+    const authenticationCertificate = findVendorCertificate(authInfo);
+    if (!authenticationCertificate) throw new Error('service info missing certificate');
+    act.authURL = childText(authInfo, 'authURL') || authURL;
+    act.useByteBooks = useByteBooks;
+    act.authenticationCertificate = authenticationCertificate;
+  }
+  async function tryRefreshSessionAuthInfo(act) {
+    try {
+      await refreshSessionAuthInfo(act);
+      return true;
+    } catch (e) {
+      console.warn('Could not refresh authentication service info:', e.message);
+      return false;
+    }
   }
   function req(node, what) {
     const t = node ? textContent(node).trim() : '';
@@ -707,7 +762,9 @@ CrossPoint.registerPlugin(async (container, api) => {
       textEl('adept:encryptedPrivateLicenseKey', await deviceKeyEncrypt(salt, licPair.private)),
     ]);
 
-    const creds = await sendAdept(act.authURL + '/SignInDirect', reqDoc);
+    const signInURL = act.authURL + '/SignInDirect' +
+      (act.useByteBooks ? BYTEBOOKS_QUERY : '');
+    const creds = await sendAdept(signInURL, reqDoc);
     if (!creds.name.endsWith('credentials')) throw new Error('unexpected sign-in reply <' + creds.name + '>');
 
     const userUuid = req(find(creds, 'user'), 'user');
@@ -772,14 +829,30 @@ CrossPoint.registerPlugin(async (container, api) => {
   async function doOperatorAuth(fulfillURL) {
     const act = session.act;
     const authBase = authBaseFrom(fulfillURL);
-    await sendAdept(authBase + '/Auth', buildAuthRequest(act));
+    let usedByteBooksAuth = false;
+    if (act.useByteBooks === undefined &&
+        await tryRefreshSessionAuthInfo(act)) {
+      await writeCredential();
+    }
+    if (act.useByteBooks) {
+      try {
+        await sendAdept(authBase + '/Auth' + BYTEBOOKS_QUERY, buildAuthRequest(act));
+        usedByteBooksAuth = true;
+      } catch (e) {
+        if (!e.adeptRejected) throw e;
+      }
+    }
+    if (!usedByteBooksAuth) {
+      await sendAdept(authBase + '/Auth', buildAuthRequest(act));
+    }
     const initReq = el('adept:licenseServiceRequest', { 'xmlns:adept': ADEPT_NS, identity: 'user' }, [
       textEl('adept:operatorURL', authBase),
     ]);
     addNonce(initReq);
     initReq.children.push(textEl('adept:user', act.userUuid));
     await signNode(initReq);
-    await sendAdept(act.activationURL + '/InitLicenseService', initReq);
+    await sendAdept(act.activationURL + '/InitLicenseService' +
+      (usedByteBooksAuth ? BYTEBOOKS_QUERY : ''), initReq);
     if (act.operatorUrls.indexOf(fulfillURL) === -1) act.operatorUrls.push(fulfillURL);
   }
   async function operatorAuth(fulfillURL) {
@@ -1223,6 +1296,9 @@ CrossPoint.registerPlugin(async (container, api) => {
         document.getElementById('lib-user').value = fields.username || '';
         try {
           session = restorePluginSession(fields);
+          if (await tryRefreshSessionAuthInfo(session.act)) {
+            await writeCredential();
+          }
           accountState.textContent = 'Connected' +
             (fields.username ? ' as ' + fields.username : '') + ' — content.key found on the SD card.';
           document.getElementById('lib-go').textContent = 'Replace account';

@@ -294,32 +294,39 @@ const ACSM_XML =
   '<adept:hmac>aG1hYw==</adept:hmac></adept:fulfillmentToken>';
 
 function adeptRelay(url, state) {
+  const baseUrl = url.split('?')[0];
   if (url.endsWith('/ActivationServiceInfo')) {
     return '<adept:service xmlns:adept="http://ns.adobe.com/adept">' +
       '<adept:authURL>https://adeactivate.adobe.com/adept</adept:authURL>' +
       '<adept:userInfoURL>https://adeactivate.adobe.com/user</adept:userInfoURL>' +
       '<adept:certificate>Y2VydA==</adept:certificate></adept:service>';
   }
-  if (url.endsWith('/AuthenticationServiceInfo')) {
+  if (baseUrl.endsWith('/AuthenticationServiceInfo') && url.includes('ofByteBooks=1')) {
+    return '<adept:service xmlns:adept="http://ns.adobe.com/adept">' +
+      '<adept:certificate ofByteBooks="true">Ynl0ZS1ib29rcy1hdXRo</adept:certificate>' +
+      '<adept:certificate ofByteBooks="false">YXV0aC1jZXJ0</adept:certificate>' +
+      '</adept:service>';
+  }
+  if (baseUrl.endsWith('/AuthenticationServiceInfo')) {
     return '<adept:service xmlns:adept="http://ns.adobe.com/adept">' +
       '<adept:certificate>YXV0aC1jZXJ0</adept:certificate></adept:service>';
   }
-  if (url.endsWith('/SignInDirect')) {
+  if (baseUrl.endsWith('/SignInDirect')) {
     return '<adept:credentials xmlns:adept="http://ns.adobe.com/adept">' +
       '<adept:user>urn:uuid:user</adept:user><adept:pkcs12>cDEy</adept:pkcs12>' +
       '<adept:licenseCertificate>bGljLWNlcnQ=</adept:licenseCertificate>' +
       '<adept:encryptedPrivateLicenseKey>ZW5j</adept:encryptedPrivateLicenseKey>' +
       '</adept:credentials>';
   }
-  if (url.endsWith('/Activate')) {
+  if (baseUrl.endsWith('/Activate')) {
     return '<adept:activationToken xmlns:adept="http://ns.adobe.com/adept">' +
       '<adept:device>urn:uuid:device</adept:device></adept:activationToken>';
   }
-  if (url.includes('/LicenseServiceInfo?')) {
+  if (baseUrl.endsWith('/LicenseServiceInfo')) {
     return '<adept:licenseServiceInfo xmlns:adept="http://ns.adobe.com/adept">' +
       '<adept:certificate>bGljZW5zZS1jZXJ0</adept:certificate></adept:licenseServiceInfo>';
   }
-  if (url.endsWith('/Fulfill')) {
+  if (baseUrl.endsWith('/Fulfill')) {
     return '<adept:fulfillmentResult xmlns:adept="http://ns.adobe.com/adept" ' +
       'xmlns:dc="http://purl.org/dc/elements/1.1/"><adept:resourceItemInfo>' +
       '<adept:src>https://download.example.overdrive.com/book.epub</adept:src>' +
@@ -328,7 +335,7 @@ function adeptRelay(url, state) {
       '<adept:encryptedKey>a2V5</adept:encryptedKey></adept:licenseToken>' +
       '</adept:resourceItemInfo><dc:title>Adobe Book</dc:title></adept:fulfillmentResult>';
   }
-  if (url.endsWith('/Auth') || url.endsWith('/InitLicenseService')) {
+  if (baseUrl.endsWith('/Auth') || baseUrl.endsWith('/InitLicenseService')) {
     return '<adept:ok xmlns:adept="http://ns.adobe.com/adept"/>';
   }
   return null;
@@ -451,6 +458,48 @@ async function activatedCredential() {
   return state.savedCredential;
 }
 
+test('libby selects and persists the ByteBooks authentication certificate during activation', async () => {
+  const { document, state } = await renderLibby({ libbyHandler: () => {
+    throw new Error('no libby calls expected during activation');
+  } });
+  document.elements['lib-user'].value = 'reader@example.com';
+  document.elements['lib-pass'].value = 'secret';
+  await document.elements['lib-go'].onclick();
+
+  assert.ok(state.relayCalls.some((call) =>
+    call.url === 'https://adeactivate.adobe.com/adept/AuthenticationServiceInfo?ofByteBooks=1'));
+  assert.ok(state.relayCalls.some((call) =>
+    call.url === 'https://adeactivate.adobe.com/adept/SignInDirect?ofByteBooks=1'));
+
+  const protectedLine = state.savedCredential.split(/\r?\n/)
+    .find((line) => line.startsWith('protectedContentState: '));
+  assert.ok(protectedLine, 'activation state should be persisted');
+  const protectedState = JSON.parse(
+    Buffer.from(protectedLine.slice('protectedContentState: '.length), 'base64').toString('utf8'));
+  assert.equal(protectedState.session.act.useByteBooks, true);
+  assert.equal(protectedState.session.act.authenticationCertificate,
+    'Ynl0ZS1ib29rcy1hdXRo');
+});
+
+test('libby refreshes the saved authentication certificate without reactivation', async () => {
+  const credential = await activatedCredential();
+  const { state } = await renderLibby({ storedCredential: credential });
+
+  assert.ok(state.relayCalls.some((call) =>
+    call.url === 'https://adeactivate.adobe.com/adept/AuthenticationServiceInfo?ofByteBooks=1'));
+  const refreshed = state.writes.find((write) => write.path === '/.crosspoint/content.key');
+  assert.ok(refreshed, 'refreshed activation state should be saved');
+  const protectedLine = Buffer.from(refreshed.data, 'base64').toString('utf8')
+    .split(/\r?\n/)
+    .find((line) => line.startsWith('protectedContentState: '));
+  const protectedState = JSON.parse(
+    Buffer.from(protectedLine.slice('protectedContentState: '.length), 'base64').toString('utf8'));
+  assert.equal(protectedState.session.act.deviceUuid, 'urn:uuid:device');
+  assert.equal(protectedState.session.act.useByteBooks, true);
+  assert.equal(protectedState.session.act.authenticationCertificate,
+    'Ynl0ZS1ib29rcy1hdXRo');
+});
+
 // A realistic identity: the plugin reads chip.id out of the JWT to name the
 // chip it is replacing.
 const LINKED_IDENTITY = 'eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJyZWFkaXZlcnNlIiwiaXNzIjoic2VudHJ5IiwiY2hpcCI6eyJpZCI6ImFiY2QxMjM0LWIzN2EtNDZiOS04NDZlLWIxMDAwMjFhNzYyMSJ9LCJleHAiOjk5OTk5OTk5OTl9.sig';
@@ -540,6 +589,10 @@ test('libby sends a protected loan through fulfillment, rights first', async () 
   assert.equal(state.downloads.length, 1);
   assert.equal(state.downloads[0].dest, '/Libby/Adobe Book.epub');
   assert.ok(state.writes.some((w) => w.path === '/Libby/Adobe Book.epub.rights'));
+  assert.ok(state.relayCalls.some((call) =>
+    call.url === 'https://fulfill.example.overdrive.com/acs/Auth?ofByteBooks=1'));
+  assert.ok(state.relayCalls.some((call) =>
+    call.url === 'https://adeactivate.adobe.com/adept/InitLicenseService?ofByteBooks=1'));
   assert.match(document.elements['lib-status'].textContent, /Sent “Adobe Book”/);
 });
 
