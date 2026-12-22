@@ -468,6 +468,26 @@ CrossPoint.registerPlugin(async (container, api) => {
     const selected = tagged || certificates[0];
     return selected ? textContent(selected).trim() : '';
   }
+  async function fetchAuthenticationServiceInfo(authURL) {
+    const base = String(authURL || ACS).replace(/\/+$/, '');
+    let authInfo;
+    let useByteBooks = false;
+    try {
+      authInfo = parseXml((await httpGet(
+        base + '/AuthenticationServiceInfo' + BYTEBOOKS_QUERY)).body);
+      useByteBooks = true;
+    } catch (e) {
+      authInfo = parseXml((await httpGet(
+        base + '/AuthenticationServiceInfo')).body);
+    }
+    const authenticationCertificate = findVendorCertificate(authInfo);
+    if (!authenticationCertificate) throw new Error('service info missing certificate');
+    return {
+      authURL: childText(authInfo, 'authURL') || base,
+      useByteBooks,
+      authenticationCertificate,
+    };
+  }
   function deepCopy(node) {
     return { name: node.name, attrs: Object.assign({}, node.attrs),
       children: node.children.map((c) => (typeof c === 'string' ? c : deepCopy(c))) };
@@ -687,42 +707,21 @@ CrossPoint.registerPlugin(async (container, api) => {
     const authURL = req(find(info, 'authURL'), 'authURL');
     const userInfoURL = req(find(info, 'userInfoURL'), 'userInfoURL');
     const certificate = req(find(info, 'certificate'), 'certificate');
-    let authInfo;
-    let useByteBooks = false;
-    try {
-      authInfo = parseXml((await httpGet(
-        authURL + '/AuthenticationServiceInfo' + BYTEBOOKS_QUERY)).body);
-      useByteBooks = true;
-    } catch (e) {
-      authInfo = parseXml((await httpGet(
-        authURL + '/AuthenticationServiceInfo')).body);
-    }
-    const authenticationCertificate = findVendorCertificate(authInfo);
-    if (!authenticationCertificate) throw new Error('service info missing certificate');
+    const authInfo = await fetchAuthenticationServiceInfo(authURL);
     return {
-      acsServer: ACS, authURL, userInfoURL, activationURL: ACS,
-      useByteBooks, certificate, authenticationCertificate,
+      acsServer: ACS, authURL: authInfo.authURL,
+      userInfoURL, activationURL: ACS,
+      useByteBooks: authInfo.useByteBooks, certificate,
+      authenticationCertificate: authInfo.authenticationCertificate,
       operatorUrls: [], licenseServiceCerts: {},
     };
   }
   async function refreshSessionAuthInfo(act) {
     if (!act) return;
-    const authURL = String(act.authURL || ACS).replace(/\/+$/, '');
-    let authInfo;
-    let useByteBooks = false;
-    try {
-      authInfo = parseXml((await httpGet(
-        authURL + '/AuthenticationServiceInfo' + BYTEBOOKS_QUERY)).body);
-      useByteBooks = true;
-    } catch (e) {
-      authInfo = parseXml((await httpGet(
-        authURL + '/AuthenticationServiceInfo')).body);
-    }
-    const authenticationCertificate = findVendorCertificate(authInfo);
-    if (!authenticationCertificate) throw new Error('service info missing certificate');
-    act.authURL = childText(authInfo, 'authURL') || authURL;
-    act.useByteBooks = useByteBooks;
-    act.authenticationCertificate = authenticationCertificate;
+    const authInfo = await fetchAuthenticationServiceInfo(act.authURL);
+    act.authURL = authInfo.authURL;
+    act.useByteBooks = authInfo.useByteBooks;
+    act.authenticationCertificate = authInfo.authenticationCertificate;
   }
   async function tryRefreshSessionAuthInfo(act) {
     try {
